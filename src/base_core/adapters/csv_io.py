@@ -7,6 +7,8 @@ from base_core.core.csv_hygiene import clean_rows
 
 
 def clean_csv_file(input_path: Path, output_path: Path, quarantine_path: Path) -> tuple[int, int]:
+    if not input_path.exists():
+        raise FileNotFoundError(f"Input CSV not found: {input_path}")
     with input_path.open("r", encoding="utf-8", newline="") as f:
         rows_all = list(csv.reader(f))
     if not rows_all:
