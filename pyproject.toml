@@ -1,7 +1,7 @@
 [project]
-name = "base-scaffold"
+name = "base-core"
 version = "0.1.0"
-description = "Add your description here"
+description = "Deterministic CSV header normalization, row validation, and quarantine CLI"
 readme = "README.md"
 authors = [
     { name = "adiewatdahell", email = "abev102208@gmail.com" }
@@ -10,7 +10,7 @@ requires-python = ">=3.14"
 dependencies = []
 
 [project.scripts]
-base-scaffold = "base_scaffold:main"
+tidycsv = "base_core.adapters.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.15,<0.14.0"]
