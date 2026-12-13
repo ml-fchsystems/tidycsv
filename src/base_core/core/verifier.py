@@ -1,6 +1,7 @@
 import ast
 import hashlib
 
+
 def check_syntax(source: str) -> bool:
     try:
         ast.parse(source)
