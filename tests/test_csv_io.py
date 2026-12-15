@@ -30,3 +30,15 @@ def test_clean_rows_deduplicates_headers() -> None:
     )
     assert h == ["email", "email_2", "email_3"]
     assert v == [["1", "2", "3"]] and q_rows == []
+
+
+def test_clean_csv_file_rejects_in_place_overwrite(tmp_path) -> None:
+    import pytest
+
+    from base_core.adapters.csv_io import clean_csv_file
+
+    src = tmp_path / "data.csv"
+    src.write_text("Name,Age\nAda,30\n", encoding="utf-8")
+    q = tmp_path / "quarantine.csv"
+    with pytest.raises(ValueError, match="in-place"):
+        clean_csv_file(src, src, q)
