@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from base_core.core.csv_hygiene import clean_rows, normalize_header
 
 
@@ -32,7 +34,7 @@ def test_clean_rows_deduplicates_headers() -> None:
     assert v == [["1", "2", "3"]] and q_rows == []
 
 
-def test_clean_csv_file_rejects_in_place_overwrite(tmp_path) -> None:
+def test_clean_csv_file_rejects_in_place_overwrite(tmp_path: Path) -> None:
     import pytest
 
     from base_core.adapters.csv_io import clean_csv_file
