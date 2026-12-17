@@ -71,9 +71,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Which duplicate row to keep when keys collide.",
     )
     parser.add_argument(
+        "--tie-breaker-col",
+        default=None,
+        help="Column whose highest value wins dedup ties (e.g. updated_at).",
+    )
+    parser.add_argument(
         "--sanitize-formulas",
         action="store_true",
         help="Neutralize Excel CSV formula-injection prefixes (=, +, -, @).",
+    )
+    parser.add_argument(
+        "--sample-csv",
+        type=Path,
+        default=None,
+        help="Optional path to write a client sign-off sample CSV.",
+    )
+    parser.add_argument(
+        "--sample-rows",
+        type=int,
+        default=50,
+        help="Number of cleaned data rows in --sample-csv (default: 50).",
     )
     parser.add_argument(
         "--audit-md",
@@ -105,8 +122,11 @@ def main(argv: list[str] | None = None) -> int:
             rules=rules,
             dedup_keys=tuple(args.dedup_key),
             tie_breaker=args.tie_breaker,
+            tie_breaker_column=args.tie_breaker_col,
             sanitize_formulas=args.sanitize_formulas,
             audit_summary_path=args.audit_md,
+            sample_output_path=args.sample_csv,
+            sample_rows=args.sample_rows,
         )
     else:
         summary = clean_csv_file_with_audit(
@@ -115,8 +135,11 @@ def main(argv: list[str] | None = None) -> int:
             args.quarantine_csv,
             dedup_keys=tuple(args.dedup_key),
             tie_breaker=args.tie_breaker,
+            tie_breaker_column=args.tie_breaker_col,
             sanitize_formulas=args.sanitize_formulas,
             audit_summary_path=args.audit_md,
+            sample_output_path=args.sample_csv,
+            sample_rows=args.sample_rows,
         )
     print(
         f"valid={summary.clean_rows} "

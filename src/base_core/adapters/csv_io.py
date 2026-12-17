@@ -149,6 +149,7 @@ def _validate_distinct_paths(
     output_path: Path,
     quarantine_path: Path,
     audit_summary_path: Path | None,
+    sample_output_path: Path | None = None,
 ) -> None:
     in_resolved = {p.resolve() for p in input_paths}
     out_resolved = output_path.resolve()
@@ -157,14 +158,19 @@ def _validate_distinct_paths(
         raise ValueError("Refusing in-place overwrite of input CSV file")
     if out_resolved == q_resolved:
         raise ValueError("output_path and quarantine_path must be distinct")
+    reserved = set(in_resolved) | {out_resolved, q_resolved}
     if audit_summary_path is not None:
         audit_resolved = audit_summary_path.resolve()
-        if audit_resolved in in_resolved or audit_resolved in (
-            out_resolved,
-            q_resolved,
-        ):
+        if audit_resolved in reserved:
             raise ValueError(
                 "audit_summary_path must be distinct from input/output/quarantine"
+            )
+        reserved.add(audit_resolved)
+    if sample_output_path is not None:
+        sample_resolved = sample_output_path.resolve()
+        if sample_resolved in reserved:
+            raise ValueError(
+                "sample_output_path must be distinct from input/output/quarantine/audit"
             )
 
 
@@ -176,16 +182,25 @@ def merge_and_clean_files(
     rules: SchemaRuleSpec | None = None,
     dedup_keys: Sequence[str] = (),
     tie_breaker: str = "first",
+    tie_breaker_column: str | None = None,
     sanitize_formulas: bool = False,
     audit_summary_path: Path | None = None,
+    sample_output_path: Path | None = None,
+    sample_rows: int = 50,
 ) -> AuditSummary:
+    if sample_rows < 1:
+        raise ValueError("sample_rows must be >= 1")
     if not input_paths:
         raise ValueError("At least one input file is required")
     for p in input_paths:
         if not p.exists():
             raise FileNotFoundError(f"Input file not found: {p}")
     _validate_distinct_paths(
-        input_paths, output_path, quarantine_path, audit_summary_path
+        input_paths,
+        output_path,
+        quarantine_path,
+        audit_summary_path,
+        sample_output_path,
     )
 
     tables: list[tuple[str, Sequence[str], Sequence[Sequence[str]]]] = []
@@ -212,6 +227,8 @@ def merge_and_clean_files(
             encoding_used=encoding_label,
             formulas_neutralized=0,
         )
+        if sample_output_path is not None:
+            _atomic_write_text(sample_output_path, "")
         if audit_summary_path is not None:
             _atomic_write_text(
                 audit_summary_path, render_audit_summary_md(summary, source_label)
@@ -230,6 +247,7 @@ def merge_and_clean_files(
         valid_after_rules,
         key_columns=dedup_keys,
         tie_breaker=tie_breaker,
+        tie_breaker_column=tie_breaker_column,
     )
     clean_data = [row for _, row in kept_indexed]
     formulas_neutralized = 0
@@ -249,6 +267,8 @@ def merge_and_clean_files(
         raise RuntimeError("Row conservation invariant violated")
 
     _atomic_write_csv(output_path, [norm_h, *clean_data])
+    if sample_output_path is not None:
+        _atomic_write_csv(sample_output_path, [norm_h, *clean_data[:sample_rows]])
 
     combined_non_clean = sorted([*all_bad, *dup_r], key=lambda item: item[0])
     q_rows: list[Sequence[str | int]] = [["row_number", "reason", "raw_cells"]]
@@ -270,13 +290,22 @@ def clean_csv_file_with_audit(
     *,
     dedup_keys: Sequence[str] = (),
     tie_breaker: str = "first",
+    tie_breaker_column: str | None = None,
     sanitize_formulas: bool = False,
     audit_summary_path: Path | None = None,
+    sample_output_path: Path | None = None,
+    sample_rows: int = 50,
 ) -> AuditSummary:
+    if sample_rows < 1:
+        raise ValueError("sample_rows must be >= 1")
     if not input_path.exists():
         raise FileNotFoundError(f"Input CSV not found: {input_path}")
     _validate_distinct_paths(
-        (input_path,), output_path, quarantine_path, audit_summary_path
+        (input_path,),
+        output_path,
+        quarantine_path,
+        audit_summary_path,
+        sample_output_path,
     )
 
     rows_all, encoding_used = _read_tabular_file(input_path)
@@ -291,6 +320,8 @@ def clean_csv_file_with_audit(
             encoding_used=encoding_used,
             formulas_neutralized=0,
         )
+        if sample_output_path is not None:
+            _atomic_write_text(sample_output_path, "")
         if audit_summary_path is not None:
             _atomic_write_text(
                 audit_summary_path,
@@ -305,6 +336,7 @@ def clean_csv_file_with_audit(
         valid_indexed,
         key_columns=dedup_keys,
         tie_breaker=tie_breaker,
+        tie_breaker_column=tie_breaker_column,
     )
     clean_data = [row for _, row in kept_indexed]
     formulas_neutralized = 0
@@ -323,6 +355,8 @@ def clean_csv_file_with_audit(
         raise RuntimeError("Row conservation invariant violated")
 
     _atomic_write_csv(output_path, [norm_h, *clean_data])
+    if sample_output_path is not None:
+        _atomic_write_csv(sample_output_path, [norm_h, *clean_data[:sample_rows]])
 
     combined_non_clean = sorted([*bad_r, *dup_r], key=lambda item: item[0])
     q_rows: list[Sequence[str | int]] = [["row_number", "reason", "raw_cells"]]
@@ -345,8 +379,11 @@ def clean_csv_file(
     *,
     dedup_keys: Sequence[str] = (),
     tie_breaker: str = "first",
+    tie_breaker_column: str | None = None,
     sanitize_formulas: bool = False,
     audit_summary_path: Path | None = None,
+    sample_output_path: Path | None = None,
+    sample_rows: int = 50,
 ) -> tuple[int, int]:
     summary = clean_csv_file_with_audit(
         input_path,
@@ -354,7 +391,10 @@ def clean_csv_file(
         quarantine_path,
         dedup_keys=dedup_keys,
         tie_breaker=tie_breaker,
+        tie_breaker_column=tie_breaker_column,
         sanitize_formulas=sanitize_formulas,
         audit_summary_path=audit_summary_path,
+        sample_output_path=sample_output_path,
+        sample_rows=sample_rows,
     )
     return summary.clean_rows, summary.quarantined_rows + summary.duplicate_rows

@@ -41,6 +41,9 @@ _EMPTY_ALIASES: Mapping[str, str] = MappingProxyType({})
 _ISO_DATE_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$")
 _US_DATE_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
 _DMY_MON_RE = re.compile(r"^(\d{1,2})[- ]([A-Za-z]{3})[- ](\d{2}|\d{4})$")
+_EXCEL_SERIAL_RE = re.compile(r"^(\d{5})(?:\.\d+)?$")
+_EXCEL_SERIAL_MIN = 20000
+_EXCEL_SERIAL_MAX = 73050
 _CURRENCY_NUMBER_RE = re.compile(r"^-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$")
 _TWO_DP = Decimal("0.01")
 
@@ -69,14 +72,22 @@ def normalize_date_iso(raw: str) -> str | None:
 
     m_iso = _ISO_DATE_RE.match(text)
     if m_iso is not None:
-        year, month, day = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        year, month, day = (
+            int(m_iso.group(1)),
+            int(m_iso.group(2)),
+            int(m_iso.group(3)),
+        )
         if _is_valid_ymd(year, month, day):
             return f"{year:04d}-{month:02d}-{day:02d}"
         return None
 
     m_us = _US_DATE_RE.match(text)
     if m_us is not None:
-        month, day, year = int(m_us.group(1)), int(m_us.group(2)), int(m_us.group(3))
+        month, day, year = (
+            int(m_us.group(1)),
+            int(m_us.group(2)),
+            int(m_us.group(3)),
+        )
         if _is_valid_ymd(year, month, day):
             return f"{year:04d}-{month:02d}-{day:02d}"
         return None
@@ -96,6 +107,24 @@ def normalize_date_iso(raw: str) -> str | None:
         if _is_valid_ymd(year, month_opt, day):
             return f"{year:04d}-{month_opt:02d}-{day:02d}"
         return None
+
+    m_serial = _EXCEL_SERIAL_RE.match(text)
+    if m_serial is not None:
+        serial = int(m_serial.group(1))
+        if _EXCEL_SERIAL_MIN <= serial <= _EXCEL_SERIAL_MAX:
+            z = serial - 25569 + 719468
+            era = (z if z >= 0 else z - 146096) // 146097
+            doe = z - era * 146097
+            yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+            year = yoe + era * 400
+            doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+            mp = (5 * doy + 2) // 153
+            day = doy - (153 * mp + 2) // 5 + 1
+            month = mp + 3 if mp < 10 else mp - 9
+            if month <= 2:
+                year += 1
+            if _is_valid_ymd(year, month, day):
+                return f"{year:04d}-{month:02d}-{day:02d}"
 
     return None
 

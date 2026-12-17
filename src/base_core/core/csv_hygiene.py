@@ -103,6 +103,7 @@ def deduplicate_indexed_rows(
     *,
     key_columns: Sequence[str],
     tie_breaker: str = "first",
+    tie_breaker_column: str | None = None,
     case_insensitive_keys: bool = True,
 ) -> tuple[list[tuple[int, list[str]]], list[tuple[int, list[str], str]]]:
     if tie_breaker not in _VALID_TIE_BREAKERS:
@@ -117,6 +118,41 @@ def deduplicate_indexed_rows(
         if resolved not in col_index:
             raise ValueError(f"Unknown deduplication key column: {raw_key!r}")
         key_indices.append(col_index[resolved])
+
+    if tie_breaker_column is not None:
+        tb_resolved = (
+            tie_breaker_column
+            if tie_breaker_column in col_index
+            else normalize_header(tie_breaker_column)
+        )
+        if tb_resolved not in col_index:
+            raise ValueError(f"Unknown tie-breaker column: {tie_breaker_column!r}")
+        tb_idx = col_index[tb_resolved]
+
+        winners: dict[tuple[str, ...], tuple[int, list[str]]] = {}
+        dups_ranked: list[tuple[int, list[str], str]] = []
+        for row_num, row in indexed_rows:
+            key = tuple(
+                row[i].casefold() if case_insensitive_keys else row[i]
+                for i in key_indices
+            )
+            prior = winners.get(key)
+            if prior is None:
+                winners[key] = (row_num, row)
+                continue
+            cand_rank = (1, row[tb_idx]) if row[tb_idx] != "" else (0, "")
+            prior_rank = (1, prior[1][tb_idx]) if prior[1][tb_idx] != "" else (0, "")
+            replace = cand_rank > prior_rank or (
+                cand_rank == prior_rank and tie_breaker == "last"
+            )
+            if replace:
+                dups_ranked.append((prior[0], prior[1], "duplicate_key"))
+                winners[key] = (row_num, row)
+            else:
+                dups_ranked.append((row_num, row, "duplicate_key"))
+        kept_ranked = sorted(winners.values(), key=lambda item: item[0])
+        dups_ranked.sort(key=lambda item: item[0])
+        return kept_ranked, dups_ranked
 
     if tie_breaker == "first":
         seen_keys: set[tuple[str, ...]] = set()
