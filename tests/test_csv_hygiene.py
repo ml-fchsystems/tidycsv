@@ -17,8 +17,6 @@ def test_clean_rows_splits_valid_and_quarantined() -> None:
     assert bad[1][2] == "column_count_mismatch"
 
 
-
-
 def test_clean_rows_golden_fixture_duplicate_headers_and_quarantine() -> None:
     with open("tests/fixtures/messy_contacts_golden.csv", encoding="utf-8") as fh:
         fixture_lines = [line.rstrip("\r\n").split(",") for line in fh]
