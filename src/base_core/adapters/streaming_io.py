@@ -11,7 +11,7 @@ from pathlib import Path
 
 from base_core.adapters.csv_io import (
     _atomic_write_text,
-    _read_xlsx_first_sheet,
+    _read_xlsx_sheets,
     _validate_distinct_paths,
 )
 from base_core.core.csv_hygiene import (
@@ -54,13 +54,7 @@ def _detect_csv_encoding(input_path: Path) -> str:
     return "utf-8-sig" if has_bom else "utf-8"
 
 
-def _read_header_only(input_path: Path) -> tuple[list[str] | None, str]:
-    suffix = input_path.suffix.lower()
-    if suffix == ".xlsm":
-        raise ValueError(f"Refusing macro-enabled .xlsm workbook: {input_path.name}")
-    if suffix == ".xlsx":
-        rows, enc = _read_xlsx_first_sheet(input_path)
-        return (rows[0] if rows else None), enc
+def _read_csv_header_only(input_path: Path) -> tuple[list[str] | None, str]:
     enc = _detect_csv_encoding(input_path)
     with input_path.open("r", encoding=enc, newline="") as fh:
         reader = csv.reader(fh)
@@ -68,11 +62,7 @@ def _read_header_only(input_path: Path) -> tuple[list[str] | None, str]:
     return first, enc
 
 
-def _iter_data_rows(input_path: Path, encoding: str) -> Iterator[list[str]]:
-    if encoding == "xlsx":
-        rows, _ = _read_xlsx_first_sheet(input_path)
-        yield from rows[1:]
-        return
+def _iter_csv_data_rows(input_path: Path, encoding: str) -> Iterator[list[str]]:
     with input_path.open("r", encoding=encoding, newline="") as fh:
         reader = csv.reader(fh)
         next(reader, None)  # skip header row
@@ -173,7 +163,11 @@ def stream_merge_and_clean_files(
     sample_output_path: Path | None = None,
     sample_rows: int = 50,
     case_insensitive_keys: bool = True,
+    xlsx_sheets: Sequence[str] = (),
+    xlsx_all_sheets: bool = False,
 ) -> AuditSummary:
+    if xlsx_sheets and xlsx_all_sheets:
+        raise ValueError("Cannot specify both xlsx_sheets and xlsx_all_sheets")
     if sample_rows < 1:
         raise ValueError("sample_rows must be >= 1")
     if tie_breaker not in _VALID_TIE_BREAKERS:
@@ -192,21 +186,39 @@ def stream_merge_and_clean_files(
     )
 
     active_rules = rules if rules is not None else SchemaRuleSpec()
-    file_metas: list[tuple[Path, str, list[str]]] = []
+    file_metas: list[tuple[str, Path, str, list[str], list[list[str]] | None]] = []
     encodings: list[str] = []
     union_headers: list[str] = []
     union_seen: set[str] = set()
 
     for p in input_paths:
-        raw_header, enc = _read_header_only(p)
-        encodings.append(enc)
-        if raw_header is not None:
-            norm_h = apply_header_aliases(raw_header, active_rules.header_aliases)
-            for col in norm_h:
-                if col not in union_seen:
-                    union_seen.add(col)
-                    union_headers.append(col)
-            file_metas.append((p, enc, norm_h))
+        suffix = p.suffix.lower()
+        if suffix == ".xlsm":
+            raise ValueError(f"Refusing macro-enabled .xlsm workbook: {p.name}")
+        if suffix == ".xlsx":
+            encodings.append("xlsx")
+            for src_name, sheet_rows, _ in _read_xlsx_sheets(
+                p, sheet_names=xlsx_sheets, all_sheets=xlsx_all_sheets
+            ):
+                if sheet_rows:
+                    norm_h = apply_header_aliases(
+                        sheet_rows[0], active_rules.header_aliases
+                    )
+                    for col in norm_h:
+                        if col not in union_seen:
+                            union_seen.add(col)
+                            union_headers.append(col)
+                    file_metas.append((src_name, p, "xlsx", norm_h, sheet_rows[1:]))
+        else:
+            raw_header, enc = _read_csv_header_only(p)
+            encodings.append(enc)
+            if raw_header is not None:
+                norm_h = apply_header_aliases(raw_header, active_rules.header_aliases)
+                for col in norm_h:
+                    if col not in union_seen:
+                        union_seen.add(col)
+                        union_headers.append(col)
+                file_metas.append((p.name, p, enc, norm_h, None))
 
     encoding_label = ",".join(dict.fromkeys(encodings))
     source_label = ", ".join(p.name for p in input_paths)
@@ -316,14 +328,17 @@ def stream_merge_and_clean_files(
 
             try:
                 pending_writes = 0
-                for src_path, enc, norm_h in file_metas:
+                for src_label, src_path, enc, norm_h, preloaded in file_metas:
                     col_pos = {col: idx for idx, col in enumerate(norm_h)}
                     align_plan = [col_pos.get(col, -1) for col in union_headers]
                     expected_len = len(norm_h)
+                    row_iter = (
+                        iter(preloaded)
+                        if preloaded is not None
+                        else _iter_csv_data_rows(src_path, enc)
+                    )
 
-                    for local_idx, raw_row in enumerate(
-                        _iter_data_rows(src_path, enc), start=1
-                    ):
+                    for local_idx, raw_row in enumerate(row_iter, start=1):
                         total_input_rows += 1
                         trimmed = [cell.strip() for cell in raw_row]
                         if len(trimmed) != expected_len:
@@ -331,7 +346,7 @@ def stream_merge_and_clean_files(
                             q_w.writerow(
                                 [
                                     total_input_rows,
-                                    f"{src_path.name}:{local_idx}:column_count_mismatch",
+                                    f"{src_label}:{local_idx}:column_count_mismatch",
                                     "; ".join(trimmed),
                                 ]
                             )
@@ -341,7 +356,7 @@ def stream_merge_and_clean_files(
                             q_w.writerow(
                                 [
                                     total_input_rows,
-                                    f"{src_path.name}:{local_idx}:empty_row",
+                                    f"{src_label}:{local_idx}:empty_row",
                                     "; ".join(trimmed),
                                 ]
                             )

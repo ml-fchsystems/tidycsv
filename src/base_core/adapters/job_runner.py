@@ -34,6 +34,8 @@ _ALLOWED_SPEC_KEYS: frozenset[str] = frozenset(
         "retention_days",
         "overwrite_workspace",
         "streaming",
+        "xlsx_sheets",
+        "xlsx_all_sheets",
         "rules",
     }
 )
@@ -62,6 +64,8 @@ class JobSpec:
     retention_days: int
     overwrite_workspace: bool
     streaming: bool = False
+    xlsx_sheets: tuple[str, ...] = ()
+    xlsx_all_sheets: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +171,10 @@ def load_job_spec(spec_path: Path) -> JobSpec:
     retention_days = _expect_int(raw, "retention_days", default=7)
     overwrite_workspace = _expect_bool(raw, "overwrite_workspace", default=False)
     streaming = _expect_bool(raw, "streaming", default=False)
+    xlsx_sheets = _expect_str_list(raw, "xlsx_sheets")
+    xlsx_all_sheets = _expect_bool(raw, "xlsx_all_sheets", default=False)
+    if xlsx_sheets and xlsx_all_sheets:
+        raise ValueError("Cannot specify both xlsx_sheets and xlsx_all_sheets")
 
     rules_obj = raw.get("rules", {})
     if not isinstance(rules_obj, dict):
@@ -203,6 +211,8 @@ def load_job_spec(spec_path: Path) -> JobSpec:
         retention_days=retention_days,
         overwrite_workspace=overwrite_workspace,
         streaming=streaming,
+        xlsx_sheets=xlsx_sheets,
+        xlsx_all_sheets=xlsx_all_sheets,
     )
 
 
@@ -249,6 +259,8 @@ def run_isolated_client_job(
     overwrite_workspace: bool = False,
     retention_days: int = 7,
     streaming: bool = False,
+    xlsx_sheets: Sequence[str] = (),
+    xlsx_all_sheets: bool = False,
 ) -> JobRunBundle:
     if retention_days < 1:
         raise ValueError("retention_days must be >= 1")
@@ -282,6 +294,8 @@ def run_isolated_client_job(
         audit_summary_path=audit_md,
         sample_output_path=sample_csv,
         sample_rows=sample_rows,
+        xlsx_sheets=xlsx_sheets,
+        xlsx_all_sheets=xlsx_all_sheets,
     )
     if not summary.row_conservation_ok:
         raise RuntimeError("Row conservation invariant violated")
@@ -422,6 +436,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Replace an existing disposable workspace with the same job_id.",
     )
     parser.add_argument(
+        "--sheet",
+        action="append",
+        default=[],
+        help="Named .xlsx worksheet to read (repeatable).",
+    )
+    parser.add_argument(
+        "--all-sheets",
+        action="store_true",
+        help="Merge all worksheets from .xlsx workbooks in tab order.",
+    )
+    parser.add_argument(
         "--streaming",
         action="store_true",
         help="Use O(1)-RAM streaming pipeline with SQLite spill-to-disk dedup.",
@@ -480,6 +505,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         overwrite_workspace = args.overwrite_workspace or spec.overwrite_workspace
         streaming = args.streaming or spec.streaming
+        xlsx_sheets = tuple(args.sheet) if args.sheet else spec.xlsx_sheets
+        xlsx_all_sheets = args.all_sheets or spec.xlsx_all_sheets
         retention_days = spec.retention_days
     else:
         if args.job_id is None or args.input_file is None:
@@ -506,6 +533,8 @@ def main(argv: list[str] | None = None) -> int:
         sample_rows = args.sample_rows if args.sample_rows is not None else 50
         overwrite_workspace = args.overwrite_workspace
         streaming = args.streaming
+        xlsx_sheets = tuple(args.sheet)
+        xlsx_all_sheets = args.all_sheets
         retention_days = 7
 
     bundle = run_isolated_client_job(
@@ -520,6 +549,8 @@ def main(argv: list[str] | None = None) -> int:
         overwrite_workspace=overwrite_workspace,
         retention_days=retention_days,
         streaming=streaming,
+        xlsx_sheets=xlsx_sheets,
+        xlsx_all_sheets=xlsx_all_sheets,
     )
     s = bundle.summary
     print(

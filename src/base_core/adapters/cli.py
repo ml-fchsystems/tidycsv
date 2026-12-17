@@ -94,6 +94,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of cleaned data rows in --sample-csv (default: 50).",
     )
     parser.add_argument(
+        "--sheet",
+        action="append",
+        default=[],
+        help="Named .xlsx worksheet to read (repeatable).",
+    )
+    parser.add_argument(
+        "--all-sheets",
+        action="store_true",
+        help="Merge all worksheets from .xlsx workbooks in tab order.",
+    )
+    parser.add_argument(
         "--streaming",
         action="store_true",
         help="Use O(1)-RAM streaming reader with SQLite spill-to-disk dedup.",
@@ -108,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
 
     use_merge_pipeline = bool(
         args.streaming
+        or args.sheet
+        or args.all_sheets
         or args.extra_input
         or args.rename
         or args.date_col
@@ -137,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
             audit_summary_path=args.audit_md,
             sample_output_path=args.sample_csv,
             sample_rows=args.sample_rows,
+            xlsx_sheets=tuple(args.sheet),
+            xlsx_all_sheets=args.all_sheets,
         )
     else:
         summary = clean_csv_file_with_audit(

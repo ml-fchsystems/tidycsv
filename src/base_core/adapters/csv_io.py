@@ -22,6 +22,8 @@ from base_core.core.normalizers import (
 )
 
 _XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_REL_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_PKG_REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 
 
 def _read_csv_with_encoding_fallback(
@@ -48,29 +50,14 @@ def _col_letters_to_index(cell_ref: str) -> int:
     return max(idx - 1, 0)
 
 
-def _read_xlsx_first_sheet(input_path: Path) -> tuple[list[list[str]], str]:
-    with zipfile.ZipFile(input_path, "r") as zf:
-        names = set(zf.namelist())
-        shared_strings: list[str] = []
-        if "xl/sharedStrings.xml" in names:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-            for si in ss_root.findall(f"{_XLSX_NS}si"):
-                parts = [t.text or "" for t in si.iter(f"{_XLSX_NS}t")]
-                shared_strings.append("".join(parts))
-
-        sheet_candidates = sorted(
-            n
-            for n in names
-            if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
-        )
-        if not sheet_candidates:
-            return [], "xlsx"
-        sheet_root = ET.fromstring(zf.read(sheet_candidates[0]))
-
+def _parse_xlsx_sheet_xml(
+    sheet_root: ET.Element,
+    shared_strings: Sequence[str],
+) -> list[list[str]]:
     rows: list[list[str]] = []
     sheet_data = sheet_root.find(f"{_XLSX_NS}sheetData")
     if sheet_data is None:
-        return [], "xlsx"
+        return rows
 
     for row_el in sheet_data.findall(f"{_XLSX_NS}row"):
         cells_by_col: dict[int, str] = {}
@@ -95,7 +82,99 @@ def _read_xlsx_first_sheet(input_path: Path) -> tuple[list[list[str]], str]:
             max_col = max(max_col, col_idx)
         if max_col >= 0:
             rows.append([cells_by_col.get(i, "") for i in range(max_col + 1)])
-    return rows, "xlsx"
+    return rows
+
+
+def _discover_xlsx_sheet_entries(
+    zf: zipfile.ZipFile,
+    names: set[str],
+) -> list[tuple[str, str]]:
+    if "xl/workbook.xml" in names and "xl/_rels/workbook.xml.rels" in names:
+        rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+        rel_targets: dict[str, str] = {}
+        for rel in rels_root.findall(f"{_PKG_REL_NS}Relationship"):
+            r_id = rel.attrib.get("Id", "")
+            target = rel.attrib.get("Target", "").lstrip("/")
+            if r_id and target:
+                norm_target = target if target.startswith("xl/") else f"xl/{target}"
+                rel_targets[r_id] = norm_target
+
+        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+        sheets_el = wb_root.find(f"{_XLSX_NS}sheets")
+        if sheets_el is not None:
+            entries: list[tuple[str, str]] = []
+            for sheet_el in sheets_el.findall(f"{_XLSX_NS}sheet"):
+                tab_name = sheet_el.attrib.get("name", "")
+                r_id = sheet_el.attrib.get(f"{_REL_NS}id", "")
+                target_path = rel_targets.get(r_id, "")
+                if tab_name and target_path in names:
+                    entries.append((tab_name, target_path))
+            if entries:
+                return entries
+
+    fallback = sorted(
+        n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+    )
+    return [(f"Sheet{i}", path) for i, path in enumerate(fallback, start=1)]
+
+
+def _read_xlsx_sheets(
+    input_path: Path,
+    *,
+    sheet_names: Sequence[str] = (),
+    all_sheets: bool = False,
+) -> list[tuple[str, list[list[str]], str]]:
+    if sheet_names and all_sheets:
+        raise ValueError("Cannot specify both xlsx_sheets and xlsx_all_sheets")
+    with zipfile.ZipFile(input_path, "r") as zf:
+        names = set(zf.namelist())
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root.findall(f"{_XLSX_NS}si"):
+                parts = [t.text or "" for t in si.iter(f"{_XLSX_NS}t")]
+                shared_strings.append("".join(parts))
+
+        entries = _discover_xlsx_sheet_entries(zf, names)
+        if not entries:
+            return []
+
+        if not sheet_names and not all_sheets:
+            _, target_path = entries[0]
+            rows = _parse_xlsx_sheet_xml(
+                ET.fromstring(zf.read(target_path)), shared_strings
+            )
+            return [(input_path.name, rows, "xlsx")]
+
+        if all_sheets:
+            selected = entries
+        else:
+            by_name = dict(entries)
+            available = ", ".join(name for name, _ in entries)
+            selected = []
+            for req in sheet_names:
+                if req not in by_name:
+                    raise ValueError(
+                        f"Sheet {req!r} not found in {input_path.name}; "
+                        f"available: {available}"
+                    )
+                selected.append((req, by_name[req]))
+
+        out: list[tuple[str, list[list[str]], str]] = []
+        for tab_name, target_path in selected:
+            rows = _parse_xlsx_sheet_xml(
+                ET.fromstring(zf.read(target_path)), shared_strings
+            )
+            out.append((f"{input_path.name}[{tab_name}]", rows, "xlsx"))
+        return out
+
+
+def _read_xlsx_first_sheet(input_path: Path) -> tuple[list[list[str]], str]:
+    sheets = _read_xlsx_sheets(input_path)
+    if not sheets:
+        return [], "xlsx"
+    _, rows, enc = sheets[0]
+    return rows, enc
 
 
 def _read_tabular_file(input_path: Path) -> tuple[list[list[str]], str]:
@@ -214,9 +293,13 @@ def merge_and_clean_files(
     audit_summary_path: Path | None = None,
     sample_output_path: Path | None = None,
     sample_rows: int = 50,
+    xlsx_sheets: Sequence[str] = (),
+    xlsx_all_sheets: bool = False,
 ) -> AuditSummary:
     if sample_rows < 1:
         raise ValueError("sample_rows must be >= 1")
+    if xlsx_sheets and xlsx_all_sheets:
+        raise ValueError("Cannot specify both xlsx_sheets and xlsx_all_sheets")
     if not input_paths:
         raise ValueError("At least one input file is required")
     for p in input_paths:
@@ -234,12 +317,22 @@ def merge_and_clean_files(
     encodings: list[str] = []
     total_input_rows = 0
     for p in input_paths:
-        rows_all, enc = _read_tabular_file(p)
-        encodings.append(enc)
-        if rows_all:
-            tables.append((p.name, rows_all[0], rows_all[1:]))
-            total_input_rows += len(rows_all) - 1
-        del rows_all
+        if p.suffix.lower() == ".xlsx":
+            sheet_tables = _read_xlsx_sheets(
+                p, sheet_names=xlsx_sheets, all_sheets=xlsx_all_sheets
+            )
+            encodings.append("xlsx")
+            for src_label, rows_all, _ in sheet_tables:
+                if rows_all:
+                    tables.append((src_label, rows_all[0], rows_all[1:]))
+                    total_input_rows += len(rows_all) - 1
+        else:
+            rows_all, enc = _read_tabular_file(p)
+            encodings.append(enc)
+            if rows_all:
+                tables.append((p.name, rows_all[0], rows_all[1:]))
+                total_input_rows += len(rows_all) - 1
+            del rows_all
 
     encoding_label = ",".join(dict.fromkeys(encodings))
     source_label = ", ".join(p.name for p in input_paths)
