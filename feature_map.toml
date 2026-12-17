@@ -14,6 +14,15 @@ allowed_adapters = [
 ]
 
 [[features]]
+feature_id = "normalizers"
+entry_module = "base_core.core.normalizers"
+state_owner = "normalized_tabular_schema"
+allowed_adapters = [
+    "base_core.adapters.csv_io",
+    "base_core.adapters.cli",
+]
+
+[[features]]
 feature_id = "verifier"
 entry_module = "base_core.core.verifier"
 state_owner = "verification_result"
