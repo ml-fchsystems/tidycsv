@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import csv
-import io
 import os
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from base_core.core.csv_hygiene import (
@@ -28,19 +27,15 @@ _XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 def _read_csv_with_encoding_fallback(
     input_path: Path,
 ) -> tuple[list[list[str]], str]:
-    raw = input_path.read_bytes()
-    if raw.startswith(b"\xef\xbb\xbf"):
-        text = raw.decode("utf-8-sig")
-        encoding_used = "utf-8-sig"
-    else:
-        try:
-            text = raw.decode("utf-8")
-            encoding_used = "utf-8"
-        except UnicodeDecodeError:
-            text = raw.decode("cp1252")
-            encoding_used = "cp1252"
-    rows_all = list(csv.reader(io.StringIO(text, newline="")))
-    return rows_all, encoding_used
+    with input_path.open("rb") as fb:
+        has_bom = fb.read(3) == b"\xef\xbb\xbf"
+    primary_enc = "utf-8-sig" if has_bom else "utf-8"
+    try:
+        with input_path.open("r", encoding=primary_enc, newline="") as fh:
+            return list(csv.reader(fh)), primary_enc
+    except UnicodeDecodeError:
+        with input_path.open("r", encoding="cp1252", newline="") as fh:
+            return list(csv.reader(fh)), "cp1252"
 
 
 def _col_letters_to_index(cell_ref: str) -> int:
@@ -136,12 +131,44 @@ def _atomic_write_text(target_path: Path, content: str) -> None:
 
 def _atomic_write_csv(
     target_path: Path,
-    rows: Sequence[Sequence[str | int]],
+    rows: Iterable[Sequence[str | int]],
 ) -> None:
-    buf = io.StringIO(newline="")
-    writer = csv.writer(buf)
-    writer.writerows(rows)
-    _atomic_write_text(target_path, buf.getvalue())
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            writer = csv.writer(handle)
+            writer.writerows(rows)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def _iter_table_rows(
+    header: Sequence[str],
+    rows: Sequence[Sequence[str]],
+) -> Iterable[Sequence[str | int]]:
+    yield header
+    yield from rows
+
+
+def _iter_quarantine_rows(
+    records: Sequence[tuple[int, list[str], str]],
+) -> Iterable[Sequence[str | int]]:
+    yield ("row_number", "reason", "raw_cells")
+    for r_num, cells, reason in records:
+        yield (r_num, reason, "; ".join(cells))
 
 
 def _validate_distinct_paths(
@@ -212,6 +239,7 @@ def merge_and_clean_files(
         if rows_all:
             tables.append((p.name, rows_all[0], rows_all[1:]))
             total_input_rows += len(rows_all) - 1
+        del rows_all
 
     encoding_label = ",".join(dict.fromkeys(encodings))
     source_label = ", ".join(p.name for p in input_paths)
@@ -239,9 +267,13 @@ def merge_and_clean_files(
     norm_h, valid_indexed, bad_struct = merge_aligned_tables(
         tables, header_aliases=active_rules.header_aliases
     )
+    del tables
+
     norm_h, valid_after_rules, bad_rules = apply_schema_rules_indexed(
         norm_h, valid_indexed, active_rules
     )
+    del valid_indexed
+
     kept_indexed, dup_r = deduplicate_indexed_rows(
         norm_h,
         valid_after_rules,
@@ -249,12 +281,18 @@ def merge_and_clean_files(
         tie_breaker=tie_breaker,
         tie_breaker_column=tie_breaker_column,
     )
+    del valid_after_rules
+
     clean_data = [row for _, row in kept_indexed]
+    del kept_indexed
+
     formulas_neutralized = 0
     if sanitize_formulas:
         clean_data, formulas_neutralized = sanitize_rows_formulas(clean_data)
 
     all_bad = [*bad_struct, *bad_rules]
+    del bad_struct, bad_rules
+
     summary = AuditSummary(
         input_rows=total_input_rows,
         clean_rows=len(clean_data),
@@ -266,15 +304,16 @@ def merge_and_clean_files(
     if not summary.row_conservation_ok:
         raise RuntimeError("Row conservation invariant violated")
 
-    _atomic_write_csv(output_path, [norm_h, *clean_data])
+    _atomic_write_csv(output_path, _iter_table_rows(norm_h, clean_data))
     if sample_output_path is not None:
-        _atomic_write_csv(sample_output_path, [norm_h, *clean_data[:sample_rows]])
+        _atomic_write_csv(
+            sample_output_path, _iter_table_rows(norm_h, clean_data[:sample_rows])
+        )
+    del clean_data
 
     combined_non_clean = sorted([*all_bad, *dup_r], key=lambda item: item[0])
-    q_rows: list[Sequence[str | int]] = [["row_number", "reason", "raw_cells"]]
-    for r_num, cells, reason in combined_non_clean:
-        q_rows.append([r_num, reason, "; ".join(cells)])
-    _atomic_write_csv(quarantine_path, q_rows)
+    del all_bad, dup_r
+    _atomic_write_csv(quarantine_path, _iter_quarantine_rows(combined_non_clean))
 
     if audit_summary_path is not None:
         _atomic_write_text(
@@ -331,6 +370,8 @@ def clean_csv_file_with_audit(
 
     input_row_count = len(rows_all) - 1
     norm_h, valid_indexed, bad_r = clean_rows_indexed(rows_all[0], rows_all[1:])
+    del rows_all
+
     kept_indexed, dup_r = deduplicate_indexed_rows(
         norm_h,
         valid_indexed,
@@ -338,7 +379,11 @@ def clean_csv_file_with_audit(
         tie_breaker=tie_breaker,
         tie_breaker_column=tie_breaker_column,
     )
+    del valid_indexed
+
     clean_data = [row for _, row in kept_indexed]
+    del kept_indexed
+
     formulas_neutralized = 0
     if sanitize_formulas:
         clean_data, formulas_neutralized = sanitize_rows_formulas(clean_data)
@@ -354,15 +399,16 @@ def clean_csv_file_with_audit(
     if not summary.row_conservation_ok:
         raise RuntimeError("Row conservation invariant violated")
 
-    _atomic_write_csv(output_path, [norm_h, *clean_data])
+    _atomic_write_csv(output_path, _iter_table_rows(norm_h, clean_data))
     if sample_output_path is not None:
-        _atomic_write_csv(sample_output_path, [norm_h, *clean_data[:sample_rows]])
+        _atomic_write_csv(
+            sample_output_path, _iter_table_rows(norm_h, clean_data[:sample_rows])
+        )
+    del clean_data
 
     combined_non_clean = sorted([*bad_r, *dup_r], key=lambda item: item[0])
-    q_rows: list[Sequence[str | int]] = [["row_number", "reason", "raw_cells"]]
-    for r_num, cells, reason in combined_non_clean:
-        q_rows.append([r_num, reason, "; ".join(cells)])
-    _atomic_write_csv(quarantine_path, q_rows)
+    del bad_r, dup_r
+    _atomic_write_csv(quarantine_path, _iter_quarantine_rows(combined_non_clean))
 
     if audit_summary_path is not None:
         _atomic_write_text(
