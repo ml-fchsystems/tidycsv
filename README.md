@@ -1,5 +1,7 @@
 # tidycsv
 
+[![CI](https://github.com/ml-fchsystems/tidycsv/actions/workflows/ci.yml/badge.svg)](https://github.com/ml-fchsystems/tidycsv/actions/workflows/ci.yml)
+
 A lightweight, deterministic Python CLI and library for cleaning messy CSV files without silently dropping bad data.
 
 `tidycsv` normalizes inconsistent column headers, deduplicates repeated header names, trims cell whitespace, and separates valid rows from malformed or empty rows into a quarantine file so every record is accounted for.
