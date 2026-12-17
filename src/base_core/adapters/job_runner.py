@@ -5,10 +5,12 @@ import re
 import shlex
 import shutil
 import tempfile
-from collections.abc import Sequence
+import tomllib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 
 from base_core.adapters.cli import _parse_aliases
 from base_core.adapters.csv_io import merge_and_clean_files
@@ -18,6 +20,45 @@ from base_core.core.verifier import sha256_bytes
 
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _DEFAULT_WORKSPACE_ROOT = Path(tempfile.gettempdir()) / "tidycsv-jobs"
+_ALLOWED_SPEC_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "job_id",
+        "inputs",
+        "workspace_root",
+        "default_currency",
+        "tie_breaker",
+        "tie_breaker_col",
+        "sample_rows",
+        "retention_days",
+        "overwrite_workspace",
+        "rules",
+    }
+)
+_ALLOWED_RULES_KEYS: frozenset[str] = frozenset(
+    {
+        "header_aliases",
+        "date_columns",
+        "currency_columns",
+        "required_columns",
+        "dedup_keys",
+    }
+)
+_VALID_TIE_BREAKERS: frozenset[str] = frozenset({"first", "last"})
+
+
+@dataclass(frozen=True, slots=True)
+class JobSpec:
+    job_id: str
+    inputs: tuple[Path, ...]
+    workspace_root: Path
+    rules: SchemaRuleSpec
+    dedup_keys: tuple[str, ...]
+    tie_breaker: str
+    tie_breaker_column: str | None
+    sample_rows: int
+    retention_days: int
+    overwrite_workspace: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +73,132 @@ class JobRunBundle:
     purge_notice_txt: Path
     purge_after_iso: str
     summary: AuditSummary
+
+
+def _expect_str(
+    data: Mapping[str, object], key: str, *, default: str | None = None
+) -> str:
+    if key not in data:
+        if default is not None:
+            return default
+        raise ValueError(f"Missing required field in job spec: {key!r}")
+    val = data[key]
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"Field {key!r} must be a non-empty string")
+    return val
+
+
+def _expect_optional_str(data: Mapping[str, object], key: str) -> str | None:
+    if key not in data:
+        return None
+    val = data[key]
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"Field {key!r} must be a non-empty string")
+    return val
+
+
+def _expect_int(data: Mapping[str, object], key: str, *, default: int) -> int:
+    if key not in data:
+        return default
+    val = data[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"Field {key!r} must be an integer")
+    return val
+
+
+def _expect_bool(data: Mapping[str, object], key: str, *, default: bool) -> bool:
+    if key not in data:
+        return default
+    val = data[key]
+    if not isinstance(val, bool):
+        raise TypeError(f"Field {key!r} must be a boolean")
+    return val
+
+
+def _expect_str_list(data: Mapping[str, object], key: str) -> tuple[str, ...]:
+    if key not in data:
+        return ()
+    val = data[key]
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise ValueError(f"Field {key!r} must be a list of strings")
+    return tuple(val)
+
+
+def load_job_spec(spec_path: Path) -> JobSpec:
+    if not spec_path.exists():
+        raise FileNotFoundError(f"Job spec file not found: {spec_path}")
+    try:
+        raw_obj: object = tomllib.loads(spec_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"Invalid TOML in {spec_path}: {exc}") from exc
+    if not isinstance(raw_obj, dict):
+        raise TypeError("Job spec root must be a TOML table")
+
+    raw: dict[str, object] = raw_obj
+    unknown_top = sorted(set(raw.keys()) - _ALLOWED_SPEC_KEYS)
+    if unknown_top:
+        raise ValueError(f"Unknown keys in job spec: {', '.join(unknown_top)}")
+
+    version = _expect_str(raw, "schema_version")
+    if version != "1.0":
+        raise ValueError(f"Unsupported job spec schema_version: {version!r}")
+
+    job_id = _expect_str(raw, "job_id")
+    raw_inputs = _expect_str_list(raw, "inputs")
+    if not raw_inputs:
+        raise ValueError("Field 'inputs' must be a non-empty list of file paths")
+    base_dir = spec_path.resolve().parent
+    resolved_inputs = tuple(
+        Path(item) if Path(item).is_absolute() else (base_dir / item).resolve()
+        for item in raw_inputs
+    )
+
+    ws_raw = _expect_optional_str(raw, "workspace_root")
+    workspace_root = Path(ws_raw) if ws_raw is not None else _DEFAULT_WORKSPACE_ROOT
+    default_currency = _expect_str(raw, "default_currency", default="USD")
+    tie_breaker = _expect_str(raw, "tie_breaker", default="first")
+    if tie_breaker not in _VALID_TIE_BREAKERS:
+        raise ValueError(f"Unsupported tie_breaker in job spec: {tie_breaker!r}")
+    tie_breaker_col = _expect_optional_str(raw, "tie_breaker_col")
+    sample_rows = _expect_int(raw, "sample_rows", default=50)
+    retention_days = _expect_int(raw, "retention_days", default=7)
+    overwrite_workspace = _expect_bool(raw, "overwrite_workspace", default=False)
+
+    rules_obj = raw.get("rules", {})
+    if not isinstance(rules_obj, dict):
+        raise TypeError("Section [rules] must be a TOML table")
+    rules_map: dict[str, object] = rules_obj
+    unknown_rules = sorted(set(rules_map.keys()) - _ALLOWED_RULES_KEYS)
+    if unknown_rules:
+        raise ValueError(f"Unknown keys in [rules]: {', '.join(unknown_rules)}")
+
+    aliases_obj = rules_map.get("header_aliases", {})
+    if not isinstance(aliases_obj, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in aliases_obj.items()
+    ):
+        raise ValueError("[rules.header_aliases] must map string keys to string values")
+
+    rules = SchemaRuleSpec(
+        header_aliases=MappingProxyType(dict(aliases_obj)),
+        date_columns=_expect_str_list(rules_map, "date_columns"),
+        currency_columns=_expect_str_list(rules_map, "currency_columns"),
+        default_currency=default_currency,
+        required_columns=_expect_str_list(rules_map, "required_columns"),
+    )
+    dedup_keys = _expect_str_list(rules_map, "dedup_keys")
+
+    return JobSpec(
+        job_id=job_id,
+        inputs=resolved_inputs,
+        workspace_root=workspace_root,
+        rules=rules,
+        dedup_keys=dedup_keys,
+        tie_breaker=tie_breaker,
+        tie_breaker_column=tie_breaker_col,
+        sample_rows=sample_rows,
+        retention_days=retention_days,
+        overwrite_workspace=overwrite_workspace,
+    )
 
 
 def _is_inside_git_repo(path: Path) -> bool:
@@ -158,8 +325,25 @@ def main(argv: list[str] | None = None) -> int:
             "outside Git with formula sanitization, sign-off sample, and SHA-256 manifest."
         ),
     )
-    parser.add_argument("job_id", help="Short job identifier (e.g. client-2026-001).")
-    parser.add_argument("input_file", type=Path, help="Primary .csv/.xlsx input file.")
+    parser.add_argument(
+        "job_id",
+        nargs="?",
+        default=None,
+        help="Short job identifier (optional if --spec is provided).",
+    )
+    parser.add_argument(
+        "input_file",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Primary .csv/.xlsx input file (optional if --spec is provided).",
+    )
+    parser.add_argument(
+        "--spec",
+        type=Path,
+        default=None,
+        help="Declarative TOML job specification file (schema_version = '1.0').",
+    )
     parser.add_argument(
         "--extra-input",
         type=Path,
@@ -170,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--workspace-root",
         type=Path,
-        default=_DEFAULT_WORKSPACE_ROOT,
+        default=None,
         help="Disposable native WSL2 directory outside Git (default: /tmp/tidycsv-jobs).",
     )
     parser.add_argument(
@@ -193,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--default-currency",
-        default="USD",
+        default=None,
         help="Default currency code when amount has no symbol/code.",
     )
     parser.add_argument(
@@ -211,7 +395,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--tie-breaker",
         choices=("first", "last"),
-        default="first",
+        default=None,
         help="Tie-breaker order when keys (and tie-breaker col) collide.",
     )
     parser.add_argument(
@@ -222,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--sample-rows",
         type=int,
-        default=50,
+        default=None,
         help="Rows to include in client sign-off sample CSV (default: 50).",
     )
     parser.add_argument(
@@ -232,23 +416,95 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    rules = SchemaRuleSpec(
-        header_aliases=_parse_aliases(args.rename),
-        date_columns=tuple(args.date_col),
-        currency_columns=tuple(args.currency_col),
-        default_currency=args.default_currency,
-        required_columns=tuple(args.required_col),
-    )
+    if args.spec is not None:
+        spec = load_job_spec(args.spec)
+        job_id = args.job_id if args.job_id is not None else spec.job_id
+        input_paths: list[Path] = (
+            [args.input_file, *args.extra_input]
+            if args.input_file is not None
+            else [*spec.inputs, *args.extra_input]
+        )
+        workspace_root = (
+            args.workspace_root
+            if args.workspace_root is not None
+            else spec.workspace_root
+        )
+        merged_aliases = {
+            **dict(spec.rules.header_aliases),
+            **_parse_aliases(args.rename),
+        }
+        rules = SchemaRuleSpec(
+            header_aliases=merged_aliases,
+            date_columns=(
+                tuple(args.date_col) if args.date_col else spec.rules.date_columns
+            ),
+            currency_columns=(
+                tuple(args.currency_col)
+                if args.currency_col
+                else spec.rules.currency_columns
+            ),
+            default_currency=(
+                args.default_currency
+                if args.default_currency is not None
+                else spec.rules.default_currency
+            ),
+            required_columns=(
+                tuple(args.required_col)
+                if args.required_col
+                else spec.rules.required_columns
+            ),
+        )
+        dedup_keys = tuple(args.dedup_key) if args.dedup_key else spec.dedup_keys
+        tie_breaker = (
+            args.tie_breaker if args.tie_breaker is not None else spec.tie_breaker
+        )
+        tie_breaker_col = (
+            args.tie_breaker_col
+            if args.tie_breaker_col is not None
+            else spec.tie_breaker_column
+        )
+        sample_rows = (
+            args.sample_rows if args.sample_rows is not None else spec.sample_rows
+        )
+        overwrite_workspace = args.overwrite_workspace or spec.overwrite_workspace
+        retention_days = spec.retention_days
+    else:
+        if args.job_id is None or args.input_file is None:
+            parser.error("job_id and input_file are required unless --spec is provided")
+        job_id = args.job_id
+        input_paths = [args.input_file, *args.extra_input]
+        workspace_root = (
+            args.workspace_root
+            if args.workspace_root is not None
+            else _DEFAULT_WORKSPACE_ROOT
+        )
+        rules = SchemaRuleSpec(
+            header_aliases=_parse_aliases(args.rename),
+            date_columns=tuple(args.date_col),
+            currency_columns=tuple(args.currency_col),
+            default_currency=(
+                args.default_currency if args.default_currency is not None else "USD"
+            ),
+            required_columns=tuple(args.required_col),
+        )
+        dedup_keys = tuple(args.dedup_key)
+        tie_breaker = args.tie_breaker if args.tie_breaker is not None else "first"
+        tie_breaker_col = args.tie_breaker_col
+        sample_rows = args.sample_rows if args.sample_rows is not None else 50
+        overwrite_workspace = args.overwrite_workspace
+        retention_days = 7
+
     bundle = run_isolated_client_job(
-        job_id=args.job_id,
-        input_paths=[args.input_file, *args.extra_input],
-        workspace_root=args.workspace_root,
+        job_id=job_id,
+        input_paths=input_paths,
+        workspace_root=workspace_root,
         rules=rules,
-        dedup_keys=tuple(args.dedup_key),
-        tie_breaker=args.tie_breaker,
-        tie_breaker_column=args.tie_breaker_col,
-        sample_rows=args.sample_rows,
-        overwrite_workspace=args.overwrite_workspace,
+        dedup_keys=dedup_keys,
+        tie_breaker=tie_breaker,
+        tie_breaker_column=tie_breaker_col,
+        sample_rows=sample_rows,
+        overwrite_workspace=overwrite_workspace,
+        retention_days=retention_days,
     )
     s = bundle.summary
     print(
