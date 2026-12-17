@@ -14,6 +14,7 @@ from types import MappingProxyType
 
 from base_core.adapters.cli import _parse_aliases
 from base_core.adapters.csv_io import merge_and_clean_files
+from base_core.adapters.streaming_io import stream_merge_and_clean_files
 from base_core.core.csv_hygiene import AuditSummary
 from base_core.core.normalizers import SchemaRuleSpec
 from base_core.core.verifier import sha256_bytes
@@ -32,6 +33,7 @@ _ALLOWED_SPEC_KEYS: frozenset[str] = frozenset(
         "sample_rows",
         "retention_days",
         "overwrite_workspace",
+        "streaming",
         "rules",
     }
 )
@@ -59,6 +61,7 @@ class JobSpec:
     sample_rows: int
     retention_days: int
     overwrite_workspace: bool
+    streaming: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +166,7 @@ def load_job_spec(spec_path: Path) -> JobSpec:
     sample_rows = _expect_int(raw, "sample_rows", default=50)
     retention_days = _expect_int(raw, "retention_days", default=7)
     overwrite_workspace = _expect_bool(raw, "overwrite_workspace", default=False)
+    streaming = _expect_bool(raw, "streaming", default=False)
 
     rules_obj = raw.get("rules", {})
     if not isinstance(rules_obj, dict):
@@ -198,6 +202,7 @@ def load_job_spec(spec_path: Path) -> JobSpec:
         sample_rows=sample_rows,
         retention_days=retention_days,
         overwrite_workspace=overwrite_workspace,
+        streaming=streaming,
     )
 
 
@@ -243,6 +248,7 @@ def run_isolated_client_job(
     sample_rows: int = 50,
     overwrite_workspace: bool = False,
     retention_days: int = 7,
+    streaming: bool = False,
 ) -> JobRunBundle:
     if retention_days < 1:
         raise ValueError("retention_days must be >= 1")
@@ -263,7 +269,8 @@ def run_isolated_client_job(
     sample_csv = deliverables_dir / f"sample_{sample_rows}.csv"
     audit_md = deliverables_dir / "audit_summary.md"
 
-    summary = merge_and_clean_files(
+    runner_fn = stream_merge_and_clean_files if streaming else merge_and_clean_files
+    summary = runner_fn(
         input_paths,
         clean_csv,
         quarantine_csv,
@@ -414,6 +421,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Replace an existing disposable workspace with the same job_id.",
     )
+    parser.add_argument(
+        "--streaming",
+        action="store_true",
+        help="Use O(1)-RAM streaming pipeline with SQLite spill-to-disk dedup.",
+    )
     args = parser.parse_args(argv)
 
     if args.spec is not None:
@@ -467,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
             args.sample_rows if args.sample_rows is not None else spec.sample_rows
         )
         overwrite_workspace = args.overwrite_workspace or spec.overwrite_workspace
+        streaming = args.streaming or spec.streaming
         retention_days = spec.retention_days
     else:
         if args.job_id is None or args.input_file is None:
@@ -492,6 +505,7 @@ def main(argv: list[str] | None = None) -> int:
         tie_breaker_col = args.tie_breaker_col
         sample_rows = args.sample_rows if args.sample_rows is not None else 50
         overwrite_workspace = args.overwrite_workspace
+        streaming = args.streaming
         retention_days = 7
 
     bundle = run_isolated_client_job(
@@ -505,6 +519,7 @@ def main(argv: list[str] | None = None) -> int:
         sample_rows=sample_rows,
         overwrite_workspace=overwrite_workspace,
         retention_days=retention_days,
+        streaming=streaming,
     )
     s = bundle.summary
     print(

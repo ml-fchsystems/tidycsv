@@ -10,6 +10,7 @@ entry_module = "base_core.core.csv_hygiene"
 state_owner = "cleaned_csv_rows"
 allowed_adapters = [
     "base_core.adapters.csv_io",
+    "base_core.adapters.streaming_io",
     "base_core.adapters.cli",
     "base_core.adapters.job_runner",
 ]
@@ -20,6 +21,7 @@ entry_module = "base_core.core.normalizers"
 state_owner = "normalized_tabular_schema"
 allowed_adapters = [
     "base_core.adapters.csv_io",
+    "base_core.adapters.streaming_io",
     "base_core.adapters.cli",
     "base_core.adapters.job_runner",
 ]

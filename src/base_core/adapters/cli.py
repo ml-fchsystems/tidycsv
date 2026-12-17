@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 
 from base_core.adapters.csv_io import clean_csv_file_with_audit, merge_and_clean_files
+from base_core.adapters.streaming_io import stream_merge_and_clean_files
 from base_core.core.normalizers import SchemaRuleSpec
 
 
@@ -93,6 +94,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of cleaned data rows in --sample-csv (default: 50).",
     )
     parser.add_argument(
+        "--streaming",
+        action="store_true",
+        help="Use O(1)-RAM streaming reader with SQLite spill-to-disk dedup.",
+    )
+    parser.add_argument(
         "--audit-md",
         type=Path,
         default=None,
@@ -101,7 +107,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     use_merge_pipeline = bool(
-        args.extra_input
+        args.streaming
+        or args.extra_input
         or args.rename
         or args.date_col
         or args.currency_col
@@ -115,7 +122,10 @@ def main(argv: list[str] | None = None) -> int:
             default_currency=args.default_currency,
             required_columns=tuple(args.required_col),
         )
-        summary = merge_and_clean_files(
+        runner_fn = (
+            stream_merge_and_clean_files if args.streaming else merge_and_clean_files
+        )
+        summary = runner_fn(
             [args.input_csv, *args.extra_input],
             args.output_csv,
             args.quarantine_csv,
