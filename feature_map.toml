@@ -11,6 +11,7 @@ state_owner = "cleaned_csv_rows"
 allowed_adapters = [
     "base_core.adapters.csv_io",
     "base_core.adapters.cli",
+    "base_core.adapters.job_runner",
 ]
 
 [[features]]
@@ -20,10 +21,13 @@ state_owner = "normalized_tabular_schema"
 allowed_adapters = [
     "base_core.adapters.csv_io",
     "base_core.adapters.cli",
+    "base_core.adapters.job_runner",
 ]
 
 [[features]]
 feature_id = "verifier"
 entry_module = "base_core.core.verifier"
 state_owner = "verification_result"
-allowed_adapters = []
+allowed_adapters = [
+    "base_core.adapters.job_runner",
+]
